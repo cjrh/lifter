@@ -20,6 +20,7 @@ mod tarfile;
 mod tarxzfile;
 #[cfg(test)]
 mod testutil;
+pub mod version;
 mod zipfile;
 
 use crate::reporter::{OutputRecord, Reporter};
@@ -552,48 +553,54 @@ fn process(section: &str, conf: &mut Config, output_dir: &Path) -> Result<Outcom
         None => return Ok(Outcome::NoHit),
     };
 
-    let existing_version = conf.version.as_ref().unwrap();
-    // TODO: must compare each of the components of the version string as integers.
-    if target_file_already_exists(conf, output_dir) && &hit.version < existing_version {
-        debug!(
-            "[{}] Found version is not newer: {}; Skipping.",
-            section, &hit.version
-        );
-        return Ok(Outcome::UpToDate {
-            version: hit.version,
-        });
-    } else if target_file_already_exists(conf, output_dir) && &hit.version == existing_version {
-        // If a commit tag has been specified for this conf, we should check
-        // that too. If the version tag is the same, and the commit hash
-        // is merely different, we will also consider that as a new version.
-        if let Some(ref found_commit) = hit.commit {
-            debug!("Found commit: {found_commit}");
-            if let Some(current_commit) = &conf.commit {
-                debug!("Current commit: {current_commit}");
-                if found_commit == current_commit {
+    if let Some(existing_version) = conf.version.as_deref() {
+        if target_file_already_exists(conf, output_dir) {
+            match version::check_update(&hit.version, existing_version) {
+                version::VersionCheck::Older => {
                     debug!(
-                        "[{}] Found version {}:{} is not newer than existing version {}:{}; Skipping.",
-                        section, &hit.version, found_commit, &existing_version, current_commit
+                        "[{}] Found version {} is older than existing version {}; Skipping.",
+                        section, hit.version, existing_version
                     );
                     return Ok(Outcome::UpToDate {
                         version: hit.version,
                     });
                 }
+                version::VersionCheck::Same => {
+                    // If a commit tag has been specified for this conf, we should check
+                    // that too. If the version tag is the same, and the commit hash
+                    // is merely different, we will also consider that as a new version.
+                    if let Some(ref found_commit) = hit.commit {
+                        debug!("Found commit: {found_commit}");
+                        if let Some(current_commit) = &conf.commit {
+                            debug!("Current commit: {current_commit}");
+                            if found_commit == current_commit {
+                                debug!(
+                                    "[{}] Found version {}:{} is not newer than existing version {}:{}; Skipping.",
+                                    section, hit.version, found_commit, existing_version, current_commit
+                                );
+                                return Ok(Outcome::UpToDate {
+                                    version: hit.version,
+                                });
+                            }
+                        }
+                        // Reaching here means there was no commit current in the config file
+                        // (or it differed). We will continue with the download and the
+                        // found_commit should get written in.
+                    } else {
+                        // If the commit tag wasn't configured, nor found when
+                        // scanning, we treat that as the commit not being different.
+                        debug!(
+                            "[{}] Found version {} is not newer than existing version {}; Skipping.",
+                            section, hit.version, existing_version
+                        );
+                        return Ok(Outcome::UpToDate {
+                            version: hit.version,
+                        });
+                    }
+                }
+                version::VersionCheck::Newer => {}
             }
-            // Reaching here means there was no commit current in the config file.
-            // We will continue with the download and the found_commit shiould
-            // get written in.
-        } else {
-            // If the commit tag wasn't configured, nor found when
-            // scanning, we treat that as the commit not being different.
-            debug!(
-                "[{}] Found version {} is not newer than existing version {}; Skipping.",
-                section, &hit.version, &existing_version
-            );
-            return Ok(Outcome::UpToDate {
-                version: hit.version,
-            });
-        };
+        }
     }
 
     info!("[{}] Downloading version {}", section, &hit.version);
@@ -1090,6 +1097,234 @@ mod tests {
             b"download body"
         );
         assert!(!dir.path().join("tool.exe.tmp").exists());
+    }
+
+    /// Run `process()` against a local mock HTTP server advertising `remote_version`
+    /// (and optional `remote_commit` via JSON API) with `existing_version` /
+    /// `existing_commit` in the config and an existing binary on disk.
+    fn process_mock_version_check(
+        existing_version: Option<&str>,
+        remote_version: &str,
+        existing_commit: Option<&str>,
+        remote_commit: Option<&str>,
+        create_existing_file: bool,
+        expect_download: bool,
+    ) -> (Result<Outcome>, tempfile::TempDir) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let remote_version_owned = remote_version.to_string();
+        let remote_commit_owned = remote_commit.map(String::from);
+        let use_json = remote_commit.is_some();
+        let download_url = format!("{base_url}/tool.exe");
+
+        let server = std::thread::spawn(move || {
+            let discovery_body = if use_json {
+                serde_json::json!({
+                    "tag_name": remote_version_owned,
+                    "target_commitish": remote_commit_owned,
+                    "assets": [{"browser_download_url": download_url}],
+                })
+                .to_string()
+            } else {
+                format!(
+                    r#"<span id="version">{remote_version_owned}</span><a href="/tool.exe">tool</a>"#
+                )
+            };
+
+            let mut responses = vec![(200u16, discovery_body)];
+            if expect_download {
+                responses.push((200u16, "new binary".to_string()));
+            }
+
+            for (status, body) in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "request did not arrive");
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("accepting request: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        if create_existing_file {
+            std::fs::write(dir.path().join("tool.exe"), b"existing binary").unwrap();
+        }
+        let mut conf = crate::testutil::make_conf_from_ini(
+            "tool.exe",
+            &[("target_filename_to_extract_from_archive", "tool.exe")],
+        );
+        conf.page_url = format!("{base_url}/release");
+        if use_json {
+            conf.method = "api_json".to_string();
+            conf.anchor_tag = "$.assets.*.browser_download_url".to_string();
+            conf.anchor_text = r"tool\.exe".to_string();
+            conf.version_tag = Some("$.tag_name".to_string());
+            conf.commit_tag = Some("$.target_commitish".to_string());
+        } else {
+            conf.anchor_tag = "a".to_string();
+            conf.anchor_text = "tool".to_string();
+            conf.version_tag = Some("#version".to_string());
+        }
+        conf.version = existing_version.map(String::from);
+        conf.commit = existing_commit.map(String::from);
+
+        let result = process("tool.exe", &mut conf, dir.path());
+        server.join().unwrap();
+        (result, dir)
+    }
+
+    #[test]
+    fn process_upgrades_multi_digit_and_annotated_versions() {
+        for (existing, remote) in [
+            (Some("1.3.4"), "1.17.3 (latest)"),
+            (Some("1.3.4"), "1.17.3"),
+            (Some("v0.9.0"), "v0.10.0"),
+            (Some("v1.0.0-rc.1"), "v1.0.0"),
+            (Some("1.0.0-stable"), "1.0.0"),
+            (Some("1.0.0-post.1"), "1.0.0"),
+            (Some("build42-1"), "build43-1"),
+            (Some("0df1234"), "a123456"),
+            (Some("64-bit v1.2.3"), "64-bit v1.2.4"),
+            (
+                Some("1.2.3 (built with v10.0.0)"),
+                "1.2.4 (built with v10.0.0)",
+            ),
+            (Some("1.2.3-Build"), "1.2.3-build"),
+            (Some("1.2.3-rc01"), "1.2.3-rc1"),
+            (Some("v1.2.3"), "weekly"),
+            (None, "1.0.0"),
+        ] {
+            let (result, dir) =
+                process_mock_version_check(existing, remote, None, None, true, true);
+            assert!(
+                matches!(result.unwrap(), Outcome::Updated { version, .. } if version == remote),
+                "expected update from {existing:?} to {remote}"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("tool.exe")).unwrap(),
+                b"new binary"
+            );
+        }
+    }
+
+    #[test]
+    fn process_skips_older_or_equivalent_versions() {
+        for (existing, remote) in [
+            ("1.17.3 (latest)", "1.17.3 (latest)"),
+            ("1.17.3 (latest)", "1.17.3"),
+            ("1.17.3 (latest)", "1.3.4"),
+            ("v0.10.0", "v0.9.0"),
+            ("v1.0.0", "v1.0.0-rc.1"),
+            ("1.0.0", "1.0.0-stable"),
+            ("1.0.0", "1.0.0-post.1"),
+            ("1.2.3 (built with v10.0.0)", "1.2.2 (built with v11.0.0)"),
+            ("v1.2.3", ""),
+            ("First release", "First release"),
+            ("weekly", "weekly"),
+        ] {
+            let (result, dir) =
+                process_mock_version_check(Some(existing), remote, None, None, true, false);
+            assert!(
+                matches!(result.unwrap(), Outcome::UpToDate { version } if version == remote),
+                "expected UpToDate for existing={existing} remote={remote}"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("tool.exe")).unwrap(),
+                b"existing binary"
+            );
+        }
+    }
+
+    #[test]
+    fn process_uses_commit_disambiguator_for_equal_versions() {
+        let (same_res, same_dir) = process_mock_version_check(
+            Some("stable"),
+            "stable",
+            Some("aaa111"),
+            Some("aaa111"),
+            true,
+            false,
+        );
+        assert!(matches!(same_res.unwrap(), Outcome::UpToDate { version } if version == "stable"));
+        assert_eq!(
+            std::fs::read(same_dir.path().join("tool.exe")).unwrap(),
+            b"existing binary"
+        );
+
+        let (diff_res, diff_dir) = process_mock_version_check(
+            Some("stable"),
+            "stable",
+            Some("aaa111"),
+            Some("bbb222"),
+            true,
+            true,
+        );
+        assert!(matches!(
+            diff_res.unwrap(),
+            Outcome::Updated { version, commit } if version == "stable" && commit.as_deref() == Some("bbb222")
+        ));
+        assert_eq!(
+            std::fs::read(diff_dir.path().join("tool.exe")).unwrap(),
+            b"new binary"
+        );
+
+        let (missing_commit_res, missing_commit_dir) =
+            process_mock_version_check(Some("stable"), "stable", None, Some("ccc333"), true, true);
+        assert!(matches!(
+            missing_commit_res.unwrap(),
+            Outcome::Updated { version, commit } if version == "stable" && commit.as_deref() == Some("ccc333")
+        ));
+        assert_eq!(
+            std::fs::read(missing_commit_dir.path().join("tool.exe")).unwrap(),
+            b"new binary"
+        );
+    }
+
+    #[test]
+    fn process_downloads_when_target_file_is_missing_even_if_version_is_current() {
+        for (existing, remote) in [("1.17.3 (latest)", "1.17.3 (latest)"), ("2.0.0", "1.17.3")] {
+            let (result, dir) =
+                process_mock_version_check(Some(existing), remote, None, None, false, true);
+            assert!(
+                matches!(result.unwrap(), Outcome::Updated { version, .. } if version == remote),
+                "expected download when binary is missing (existing={existing}, remote={remote})"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("tool.exe")).unwrap(),
+                b"new binary"
+            );
+        }
     }
 
     #[test]
